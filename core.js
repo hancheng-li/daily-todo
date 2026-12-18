@@ -1,5 +1,5 @@
 // Daily Todo core logic for the web app: a line-by-line port of Sources/DailyTodoCore (Swift).
-// Same data as todo-data.json: {version, projects: [...], items: [...]}, with
+// Same data as todo-data.json: {version, projects: [...], items: [...], groceries: [...]}, with
 //   times  "2026-12-13T22:01:54Z"  (UTC, whole seconds; Swift's .iso8601)
 //   days   "2026-12-20"            (local calendar day)
 //   ids    uppercase UUID strings  (Swift writes them uppercase; compared as strings here)
@@ -101,7 +101,22 @@ export function normalize(raw, now = new Date()) {
     modifiedAt: time(i.modifiedAt) ?? t,
     deletedAt: time(i.deletedAt),
   }));
-  return { version: raw.version ?? 1, projects, items };
+  const count = (n, min) => (Number.isInteger(n) && n >= min ? n : min);
+  const groceries = (raw.groceries || []).filter((g) => typeof g.name === "string").map((g) => clean({
+    id: (g.id || newID()).toUpperCase(),
+    name: g.name,
+    store: STORE_KEYS.includes(g.store) ? g.store : STORE_KEYS[0],
+    qty: count(g.qty, 1),
+    note: g.note ?? "",
+    timesBought: count(g.timesBought, 0),
+    addedAt: time(g.addedAt) ?? time(g.createdAt) ?? t,
+    checkedAt: time(g.checkedAt),
+    clearedAt: time(g.clearedAt),
+    createdAt: time(g.createdAt) ?? t,
+    modifiedAt: time(g.modifiedAt) ?? t,
+    deletedAt: time(g.deletedAt),
+  }));
+  return { version: raw.version ?? 1, projects, items, groceries };
 }
 
 export function emptyData(now = new Date()) {
@@ -110,6 +125,7 @@ export function emptyData(now = new Date()) {
     version: 1,
     projects: [{ id: INBOX_ID, name: "Inbox", colorIndex: 0, sortOrder: -1, createdAt: t, modifiedAt: t }],
     items: [],
+    groceries: [],
   };
 }
 
@@ -136,6 +152,7 @@ export function ensureInbox(data, now = new Date()) {
 export function purgeTombstones(data, cutoffMs) {
   data.items = data.items.filter((i) => !(i.deletedAt && ms(i.deletedAt) < cutoffMs));
   data.projects = data.projects.filter((p) => !(p.deletedAt && ms(p.deletedAt) < cutoffMs && p.id !== INBOX_ID));
+  data.groceries = (data.groceries || []).filter((g) => !(g.deletedAt && ms(g.deletedAt) < cutoffMs));
   return data;
 }
 
@@ -151,6 +168,7 @@ export function merge(local, remote) {
     version: Math.max(local.version, remote.version),
     projects: mergeRecords(local.projects, remote.projects),
     items: mergeRecords(local.items, remote.items),
+    groceries: mergeRecords(local.groceries || [], remote.groceries || []),
   };
 }
 
@@ -195,7 +213,8 @@ export function sameRecords(a, b) {
     const m = new Map(y.map((r) => [r.id, r]));
     return x.every((r) => m.has(r.id) && sameRecord(r, m.get(r.id)));
   };
-  return a.version === b.version && same(a.items, b.items) && same(a.projects, b.projects);
+  return a.version === b.version && same(a.items, b.items) && same(a.projects, b.projects)
+    && same(a.groceries || [], b.groceries || []);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -207,14 +226,22 @@ export function stamp(before, after, now = new Date()) {
   const t = isoTime(now);
   const changedItems = new Set(changes(before.items, after.items).filter(([, n]) => n).map(([, n]) => n.id));
   const changedProjects = new Set(changes(before.projects, after.projects).filter(([, n]) => n).map(([, n]) => n.id));
+  const changedGroceries = new Set(changes(before.groceries || [], after.groceries || []).filter(([, n]) => n).map(([, n]) => n.id));
   for (const i of out.items) if (changedItems.has(i.id)) i.modifiedAt = t;
   for (const p of out.projects) if (changedProjects.has(p.id)) p.modifiedAt = t;
+  for (const g of out.groceries || []) if (changedGroceries.has(g.id)) g.modifiedAt = t;
   return out;
 }
 
 /** What to put back to undo before -> after. */
 export function revert(before, after) {
-  return { items: changes(before.items, after.items), projects: changes(before.projects, after.projects) };
+  return { items: changes(before.items, after.items), projects: changes(before.projects, after.projects),
+    groceries: changes(before.groceries || [], after.groceries || []) };
+}
+
+/** True if the revert has nothing to put back (the edit changed nothing). */
+export function isEmptyRevert(r) {
+  return !r.items.length && !r.projects.length && !r.groceries.length;
 }
 
 /**
@@ -237,8 +264,10 @@ export function applyRevert(r, data, now = new Date()) {
       if (x) { x.deletedAt = t; x.modifiedAt = t; }
     }
   };
+  out.groceries = out.groceries || [];
   put(r.items, out.items);
   put(r.projects, out.projects);
+  put(r.groceries || [], out.groceries);
   return out;
 }
 
@@ -531,4 +560,129 @@ export function moveProject(d, id, offset) {
   [order[i], order[j]] = [order[j], order[i]];
   order.forEach((p, n) => { d.projects.find((x) => x.id === p.id).sortOrder = n + 1; });
   return "Projects reordered";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Groceries (Groceries.swift): one shopping list per store, plus "buy again" from past trips.
+// A grocery record is on the list (to buy), in the cart (checkedAt), or bought (clearedAt: kept as
+// history for "buy again"). Re-adding a name the store has seen revives that record, so each
+// store keeps one record per thing ever bought, and the history stays small.
+
+export const STORES = [
+  { key: "costco", name: "Costco", short: "Costco" },
+  { key: "ranch99", name: "99 Ranch", short: "99 Ranch" },
+  { key: "tjwf", name: "Trader Joe's / Whole Foods", short: "TJ's / WF" },
+];
+const STORE_KEYS = STORES.map((s) => s.key);
+
+const liveGroceries = (d) => (d.groceries || []).filter((g) => !g.deletedAt);
+const nameKey = (s) => s.trim().toLowerCase().replace(/\s+/g, " ");
+
+/** To buy at a store, in the order added. */
+export function groceryList(d, store) {
+  return liveGroceries(d).filter((g) => g.store === store && !g.clearedAt && !g.checkedAt)
+    .sort((a, b) => ms(a.addedAt) - ms(b.addedAt));
+}
+
+/** In the cart at a store, in the order ticked. */
+export function groceryCart(d, store) {
+  return liveGroceries(d).filter((g) => g.store === store && !g.clearedAt && g.checkedAt)
+    .sort((a, b) => ms(a.checkedAt) - ms(b.checkedAt));
+}
+
+/** Bought before and not on the list now: most often bought first, then most recent. Filtered by typed text. */
+export function buyAgain(d, store, query = "", limit = 12) {
+  const q = nameKey(query);
+  return liveGroceries(d).filter((g) => g.store === store && g.clearedAt && (!q || nameKey(g.name).includes(q)))
+    .sort((a, b) => b.timesBought - a.timesBought || ms(b.clearedAt) - ms(a.clearedAt))
+    .slice(0, limit);
+}
+
+/** "bok choy x2, the big bag" -> {name: "bok choy", qty: 2, note: "the big bag"}; qty and note null if not typed. */
+export function parseGrocery(text) {
+  const comma = text.indexOf(",");
+  const head = (comma >= 0 ? text.slice(0, comma) : text).trim();
+  const note = comma >= 0 ? text.slice(comma + 1).trim() : "";
+  let qty = null;
+  const words = head.split(/\s+/).filter(Boolean).filter((w) => {
+    const m = /^(?:[x×](\d+)|(\d+)[x×])$/i.exec(w);
+    if (m && qty === null && +(m[1] || m[2]) > 0) { qty = +(m[1] || m[2]); return false; }
+    return true;
+  });
+  return { name: words.join(" "), qty, note: note || null };
+}
+
+/**
+ * Add from the store's add field. A name already on this store's list (or in its cart) is put back
+ * on the list; one from its history is revived; else a new record. Returns "" if there was no name.
+ */
+export function addGrocery(d, text, store, now = new Date()) {
+  const q = parseGrocery(text);
+  if (!q.name) return "";
+  const t = isoTime(now);
+  d.groceries = d.groceries || [];
+  const g = d.groceries.find((x) => !x.deletedAt && x.store === store && nameKey(x.name) === nameKey(q.name));
+  if (g) {
+    const wasBought = Boolean(g.clearedAt);
+    delete g.checkedAt;
+    delete g.clearedAt; // the name keeps its first spelling: "eggs" doesn't rename "Eggs"
+    g.qty = q.qty ?? (wasBought ? 1 : g.qty); // a quantity is per trip; a note ("pork and chive") is kept
+    if (q.note) g.note = q.note;
+    if (wasBought) g.addedAt = t;
+    return wasBought ? "Added" : "Already on the list";
+  }
+  d.groceries.push({ id: newID(), name: q.name, store, qty: q.qty ?? 1, note: q.note ?? "", timesBought: 0,
+    addedAt: t, createdAt: t, modifiedAt: t });
+  return "Added";
+}
+
+const pickGroceries = (d, ids) => liveGroceries(d).filter((g) => ids.includes(g.id));
+
+/** Into the cart, or back on the list if all are in the cart already. */
+export function toggleGrocery(d, ids, now = new Date()) {
+  const all = pickGroceries(d, ids).every((g) => g.checkedAt);
+  for (const g of pickGroceries(d, ids)) {
+    if (all) delete g.checkedAt; else g.checkedAt = isoTime(now);
+  }
+  return all ? "Back on the list" : "In the cart";
+}
+
+/** Done shopping at a store: what's in the cart counts as bought and moves to "buy again". */
+export function clearCart(d, store, now = new Date()) {
+  const cart = groceryCart(d, store);
+  for (const g of cart) {
+    delete g.checkedAt;
+    g.clearedAt = isoTime(now);
+    g.timesBought += 1;
+  }
+  return cart.length ? "Cart cleared" : "";
+}
+
+/** Put bought things back on the list (from "buy again"). */
+export function rebuy(d, ids, now = new Date()) {
+  for (const g of pickGroceries(d, ids)) {
+    delete g.clearedAt;
+    delete g.checkedAt;
+    g.qty = 1;
+    g.addedAt = isoTime(now);
+  }
+  return "Added";
+}
+
+/** Replace a grocery's editable fields (name, qty, note, store). */
+export function updateGrocery(d, edited) {
+  const g = (d.groceries || []).find((x) => x.id === edited.id);
+  if (g) {
+    g.name = edited.name;
+    g.qty = Math.max(1, Math.round(+edited.qty) || 1);
+    g.note = edited.note ?? "";
+    g.store = STORE_KEYS.includes(edited.store) ? edited.store : g.store;
+  }
+  return "Edited";
+}
+
+/** Delete for good, history included (tombstones, so it syncs). */
+export function deleteGroceries(d, ids, now = new Date()) {
+  for (const g of pickGroceries(d, ids)) g.deletedAt = isoTime(now);
+  return "Deleted";
 }
