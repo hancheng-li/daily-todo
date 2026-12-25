@@ -19,11 +19,11 @@ const state = {
   data: loadData(),
   today: C.dayOf(),
   route: { name: "today" }, // today | tomorrow | projects | project (id) | archive | groceries
-  sheet: null, // {kind: "item" | "project" | "grocery", draft}
+  sheet: null, // {kind: "item" | "project" | "grocery" | "store", draft}
   toast: null, // {text, revert, until}
   archiveTab: "archived",
   quick: {}, // quick-add text per screen (groceries: per store, "grocery:<store>")
-  store: C.STORES.some((x) => x.key === localStorage.getItem(KEY_STORE)) ? localStorage.getItem(KEY_STORE) : C.STORES[0].key,
+  store: localStorage.getItem(KEY_STORE), // groceriesScreen falls back to the first if it's gone
   sync: { status: "idle", message: "" }, // idle | ok | saving | offline | error
   signIn: { email: "", password: "", error: "", busy: false },
 };
@@ -42,7 +42,7 @@ function loadData() {
     // a fresh phone starts with only an epoch-stamped Inbox, so the synced Inbox wins the merge
     if (raw) return C.ensureInbox(C.normalize(JSON.parse(raw)));
   } catch { /* corrupt cache: start empty and let the cloud refill it */ }
-  return C.ensureInbox({ version: 1, projects: [], items: [], groceries: [] });
+  return C.ensureInbox({ version: 1, projects: [], items: [], groceries: [], stores: [] });
 }
 
 function setData(d) {
@@ -356,10 +356,13 @@ function archiveScreen() {
 // ---------------------------------------------------------------------------------------------
 // Groceries: one list per store; tick into the cart, clear the cart when done, buy again from history
 
-function groceryRow(g) {
+/** A list's color, which its circles and quantity pills pick up. */
+const storeColor = (s) => `style="--pc:${color(s)}"`;
+
+function groceryRow(g, s) {
   const inCart = Boolean(g.checkedAt);
-  return `<div class="row grocery st-${g.store} ${inCart ? "done" : ""}" data-act="open-grocery" data-id="${g.id}">
-    <button class="check ${inCart ? "on" : ""}" data-act="tick" data-id="${g.id}" aria-label="${inCart ? "Back on the list" : "In the cart"}">${inCart ? ICON.check : ""}</button>
+  return `<div class="row grocery ${inCart ? "done" : ""}" ${storeColor(s)} data-act="open-grocery" data-id="${g.id}">
+    <button class="check ${inCart ? "on" : ""}" data-act="tick" data-id="${g.id}" aria-label="${inCart ? "Back on the list" : C.isCustomStore(g.store) ? "Done" : "In the cart"}">${inCart ? ICON.check : ""}</button>
     <div class="body"><div class="title">${esc(g.name)}${g.qty > 1 ? ` <span class="qty">x${g.qty}</span>` : ""}</div>
       ${g.note ? `<div class="note">${esc(g.note)}</div>` : ""}</div>
   </div>`;
@@ -369,28 +372,33 @@ function groceryRow(g) {
 function buyAgainHTML(store) {
   const q = state.quick[`grocery:${store}`] || "";
   const gs = C.buyAgain(state.data, store, q);
-  return `<div class="buyagain">${gs.length ? `<div class="section-head"><span class="eyebrow">${q.trim() ? "Bought before" : "Buy again"}</span></div>
+  const [again, before] = C.isCustomStore(store) ? ["Add again", "Used before"] : ["Buy again", "Bought before"];
+  return `<div class="buyagain">${gs.length ? `<div class="section-head"><span class="eyebrow">${q.trim() ? before : again}</span></div>
     <div class="chips">${gs.map((g) => `<button class="chip" data-act="rebuy" data-id="${g.id}">+ ${esc(g.name)}</button>`).join("")}</div>` : ""}</div>`;
 }
 
 function groceriesScreen() {
-  const d = state.data, store = state.store;
-  const s = C.STORES.find((x) => x.key === store);
+  const d = state.data, all = C.stores(d);
+  const s = all.find((x) => x.key === state.store) || all[0];
+  const store = state.store = s.key;
+  const custom = C.isCustomStore(store); // may not be for shopping, so its wording is neutral
   const list = C.groceryList(d, store), cart = C.groceryCart(d, store);
-  const total = C.STORES.reduce((n, x) => n + C.groceryList(d, x.key).length, 0);
-  const sub = total ? `${plural(total, "thing")} to buy across your stores.` : "Nothing to buy right now.";
-  return hero("Groceries", "Shopping list", sub)
-    + `<div class="seg stores">${C.STORES.map((x) => {
+  const total = C.openCount(d);
+  const sub = total ? `${plural(total, "thing")} on your lists.` : "Nothing on your lists right now.";
+  return hero("Groceries", "Shopping list", sub,
+      `<button class="pillbtn" data-act="new-store">${ICON.plus} New list</button>`
+      + (custom ? `<button class="pillbtn" data-act="edit-store" data-store="${store}">${ICON.more} Edit list</button>` : ""))
+    + `<div class="seg stores">${all.map((x) => {
       const n = C.groceryList(d, x.key).length;
-      return `<button class="st-${x.key} ${x.key === store ? "on" : ""}" data-act="store" data-store="${x.key}">${esc(x.short)}${n ? `<b>${n}</b>` : ""}</button>`;
+      return `<button class="${x.key === store ? "on" : ""}" ${storeColor(x)} data-act="store" data-store="${x.key}">${esc(x.short)}${n ? `<b>${n}</b>` : ""}</button>`;
     }).join("")}</div>`
-    + quickAdd(`grocery:${store}`, `Add to ${s.short}…  try “bok choy x2”`)
-    + (list.length ? `<div class="list">${list.map(groceryRow).join("")}</div>`
+    + quickAdd(`grocery:${store}`, custom ? "Add…  try “cookies x2”" : `Add to ${s.short}…  try “bok choy x2”`)
+    + (list.length ? `<div class="list">${list.map((g) => groceryRow(g, s)).join("")}</div>`
       : cart.length ? "" : `<p class="none">Nothing on the ${esc(s.name)} list.</p>`)
     + buyAgainHTML(store)
-    + (cart.length ? `<section class="section"><div class="section-head"><span class="eyebrow">In cart<b>${cart.length}</b></span>
-        <button class="clear" data-act="clear-cart" data-store="${store}">Clear cart</button></div>
-        <div class="list">${cart.map(groceryRow).join("")}</div></section>` : "");
+    + (cart.length ? `<section class="section"><div class="section-head"><span class="eyebrow">${custom ? "Done" : "In cart"}<b>${cart.length}</b></span>
+        <button class="clear" data-act="clear-cart" data-store="${store}">${custom ? "Clear done" : "Clear cart"}</button></div>
+        <div class="list">${cart.map((g) => groceryRow(g, s)).join("")}</div></section>` : "");
 }
 
 function tabbar() {
@@ -441,19 +449,33 @@ function itemSheet(dr) {
 
 function grocerySheet(dr) {
   const inCart = Boolean(dr.checkedAt);
-  return `<div class="sheet-bar"><button data-act="close-sheet">Cancel</button><b>Grocery</b><button class="strong" data-act="save-grocery">Done</button></div>
+  return `<div class="sheet-bar"><button data-act="close-sheet">Cancel</button><b>${C.isCustomStore(dr.store) ? "Item" : "Grocery"}</b><button class="strong" data-act="save-grocery">Done</button></div>
     <div class="field"><label for="f-gname">Name</label><input type="text" id="f-gname" data-draft="name" value="${esc(dr.name)}" autocomplete="off"></div>
     <div class="field"><span class="label">Quantity</span><div class="inline stepper">
       <button class="chip" data-act="draft-qty" data-step="-1" aria-label="Fewer">−</button><b>${dr.qty}</b>
       <button class="chip" data-act="draft-qty" data-step="1" aria-label="More">+</button></div></div>
     <div class="field"><label for="f-gnote">Note</label><input type="text" id="f-gnote" data-draft="note" value="${esc(dr.note || "")}" placeholder="pork and chive, the big bag" autocomplete="off"></div>
-    <div class="field"><span class="label">Store</span><div class="seg stores">
-      ${C.STORES.map((x) => `<button class="st-${x.key} ${dr.store === x.key ? "on" : ""}" data-act="draft-store" data-store="${x.key}">${esc(x.short)}</button>`).join("")}
+    <div class="field"><span class="label">List</span><div class="seg stores">
+      ${C.stores(state.data).map((x) => `<button class="${dr.store === x.key ? "on" : ""}" ${storeColor(x)} data-act="draft-store" data-store="${x.key}">${esc(x.short)}</button>`).join("")}
     </div></div>
     <div class="actions">
-      ${dr.clearedAt ? "" : `<button class="btn" data-act="sheet-tick" data-id="${dr.id}">${inCart ? "Back on the list" : "Put in the cart"}</button>`}
+      ${dr.clearedAt ? "" : `<button class="btn" data-act="sheet-tick" data-id="${dr.id}">${inCart ? "Back on the list" : C.isCustomStore(dr.store) ? "Mark done" : "Put in the cart"}</button>`}
       <button class="btn danger" data-act="sheet-delete-grocery" data-id="${dr.id}">Delete${dr.timesBought ? " (and forget it)" : ""}</button>
     </div>`;
+}
+
+/** Color picker for the open sheet's draft. */
+const swatches = (dr) => `<div class="field"><span class="label">Color</span><div class="swatches">
+      ${Array.from({ length: C.PROJECT_COLOR_COUNT }, (_, k) => `<button class="${dr.colorIndex === k ? "on" : ""}" style="background:var(--c${k})" data-act="draft-color" data-k="${k}" aria-label="Color ${k}"></button>`).join("")}
+    </div></div>`;
+
+function storeSheet(dr) {
+  const isNew = !dr.id;
+  return `<div class="sheet-bar"><button data-act="close-sheet">Cancel</button><b>${isNew ? "New list" : "List"}</b>
+      <button class="strong" data-act="save-store">${isNew ? "Add" : "Done"}</button></div>
+    <div class="field"><label for="f-sname">Name</label><input type="text" id="f-sname" data-draft="name" value="${esc(dr.name)}" placeholder="H Mart, or Bring this weekend" autocomplete="off"></div>
+    ${swatches(dr)}
+    ${isNew ? "" : `<div class="actions"><button class="btn danger" data-act="delete-store" data-store="${dr.id}">Delete list and everything on it</button></div>`}`;
 }
 
 function projectSheet(dr) {
@@ -461,9 +483,7 @@ function projectSheet(dr) {
   return `<div class="sheet-bar"><button data-act="close-sheet">Cancel</button><b>${isNew ? "New project" : "Project"}</b>
       <button class="strong" data-act="save-project">${isNew ? "Add" : "Done"}</button></div>
     <div class="field"><label for="f-name">Name</label><input type="text" id="f-name" data-draft="name" value="${esc(dr.name)}" autocomplete="off"></div>
-    <div class="field"><span class="label">Color</span><div class="swatches">
-      ${Array.from({ length: C.PROJECT_COLOR_COUNT }, (_, k) => `<button class="${dr.colorIndex === k ? "on" : ""}" style="background:var(--c${k})" data-act="draft-color" data-k="${k}" aria-label="Color ${k}"></button>`).join("")}
-    </div></div>
+    ${swatches(dr)}
     ${isNew || isInbox ? "" : `<div class="actions">
       <div class="inline"><button class="btn" data-act="project-up" data-id="${dr.id}">Move up</button><button class="btn" data-act="project-down" data-id="${dr.id}">Move down</button></div>
       <button class="btn danger" data-act="delete-project" data-id="${dr.id}">Delete project and its tasks</button>
@@ -515,7 +535,8 @@ function sheetHTML() {
   const enter = sh.drawn ? "" : "enter";
   sh.drawn = true;
   return `<div class="scrim ${enter}" data-act="close-sheet"></div><div class="sheet ${enter}" role="dialog">
-    ${sh.kind === "item" ? itemSheet(sh.draft) : sh.kind === "grocery" ? grocerySheet(sh.draft) : projectSheet(sh.draft)}</div>`;
+    ${sh.kind === "item" ? itemSheet(sh.draft) : sh.kind === "grocery" ? grocerySheet(sh.draft)
+      : sh.kind === "store" ? storeSheet(sh.draft) : projectSheet(sh.draft)}</div>`;
 }
 
 function toastHTML() {
@@ -607,6 +628,27 @@ function saveProject() {
   else edit((d) => { C.addProject(d, name, dr.colorIndex); return "Project added"; });
 }
 
+function selectStore(key) {
+  state.store = key;
+  localStorage.setItem(KEY_STORE, key);
+}
+
+function openStore(key) {
+  const s = key && (state.data.stores || []).find((x) => x.id === key);
+  state.sheet = { kind: "store", draft: s ? C.clone(s) : { id: null, name: "", colorIndex: C.nextStoreColor(state.data) } };
+  render();
+  if (!s) document.getElementById("f-sname")?.focus();
+}
+
+function saveStore() {
+  const dr = state.sheet.draft;
+  const name = dr.name.trim();
+  if (!name) return document.getElementById("f-sname")?.focus();
+  state.sheet = null;
+  if (dr.id) { if (!edit((d) => C.updateStore(d, dr.id, name, dr.colorIndex))) render(); }
+  else edit((d) => { selectStore(C.addStore(d, name, dr.colorIndex)); return "List added"; });
+}
+
 /** Item actions from a sheet close it first, so the toast and list show the result. */
 function sheetAction(change) {
   state.sheet = null;
@@ -628,7 +670,15 @@ document.addEventListener("click", (e) => {
     case "tomorrow": return edit((d) => C.toggleTomorrow(d, ids, today));
     case "restore": return edit((d) => C.restore(d, ids));
     case "undo": return undo();
-    case "store": state.store = el.dataset.store; localStorage.setItem(KEY_STORE, state.store); return render();
+    case "store": selectStore(el.dataset.store); return render();
+    case "new-store": return openStore(null);
+    case "edit-store": return openStore(el.dataset.store);
+    case "save-store": return saveStore();
+    case "delete-store": {
+      const key = el.dataset.store, s = C.stores(state.data).find((x) => x.key === key);
+      if (!s || !confirm(`Delete “${s.name}” and everything on it? You can undo right after.`)) return;
+      return sheetAction((d) => C.deleteStore(d, key));
+    }
     case "tick": return edit((d) => C.toggleGrocery(d, ids), { toast: false }); // tap again to undo
     case "clear-cart": return edit((d) => C.clearCart(d, el.dataset.store));
     case "rebuy": state.quick[`grocery:${state.store}`] = ""; return edit((d) => C.rebuy(d, ids), { toast: false });

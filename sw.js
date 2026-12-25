@@ -1,6 +1,6 @@
 // Service worker: lets the app open offline. Network first (so updates arrive at once),
 // falling back to the cached copy. Only the app's own files are cached, never Supabase requests.
-const CACHE = "dailytodo-v2";
+const CACHE = "dailytodo-v3";
 const SHELL = ["./", "index.html", "style.css", "app.js", "core.js", "cloud.js", "config.js",
   "manifest.webmanifest", "icons/icon-180.png", "icons/icon-192.png"];
 

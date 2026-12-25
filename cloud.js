@@ -5,7 +5,7 @@
 // write back only if the rev is still the one we merged with (compare-and-swap); if another
 // device wrote in between, fetch, merge and try again.
 
-import { merge, purgeTombstones, sameRecords, TOMBSTONE_LIFETIME_MS } from "./core.js";
+import { merge, purgeTombstones, sameRecords, toDocument, TOMBSTONE_LIFETIME_MS } from "./core.js";
 
 export class CloudError extends Error {
   constructor(kind, message) {
@@ -101,7 +101,7 @@ export class Supabase {
 
   /** Write doc if the server still has rev expectedRev (0 = no row yet). New rev, or null if someone wrote first. */
   async putDoc(doc, expectedRev) {
-    const body = { rev: expectedRev + 1, data: doc };
+    const body = { rev: expectedRev + 1, data: toDocument(doc) };
     if (expectedRev === 0) {
       // 409 = a row appeared since we looked
       const [status] = await this.rest("POST", "", body, "return=minimal", [201, 409]);

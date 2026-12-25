@@ -1,5 +1,5 @@
 // Daily Todo core logic for the web app: a line-by-line port of Sources/DailyTodoCore (Swift).
-// Same data as todo-data.json: {version, projects: [...], items: [...], groceries: [...]}, with
+// Same data as todo-data.json: {version, projects: [...], items: [...], groceries: [...], stores: [...]}, with
 //   times  "2026-12-13T22:01:54Z"  (UTC, whole seconds; Swift's .iso8601)
 //   days   "2026-12-20"            (local calendar day)
 //   ids    uppercase UUID strings  (Swift writes them uppercase; compared as strings here)
@@ -102,10 +102,10 @@ export function normalize(raw, now = new Date()) {
     deletedAt: time(i.deletedAt),
   }));
   const count = (n, min) => (Number.isInteger(n) && n >= min ? n : min);
-  const groceries = (raw.groceries || []).filter((g) => typeof g.name === "string").map((g) => clean({
+  const groceries = [...(raw.groceries || []), ...(raw.customGroceries || [])].filter((g) => typeof g.name === "string").map((g) => clean({
     id: (g.id || newID()).toUpperCase(),
     name: g.name,
-    store: STORE_KEYS.includes(g.store) ? g.store : STORE_KEYS[0],
+    store: STORE_KEYS.includes(g.store) ? g.store : isID(g.store) ? g.store.toUpperCase() : STORE_KEYS[0],
     qty: count(g.qty, 1),
     note: g.note ?? "",
     timesBought: count(g.timesBought, 0),
@@ -116,7 +116,29 @@ export function normalize(raw, now = new Date()) {
     modifiedAt: time(g.modifiedAt) ?? t,
     deletedAt: time(g.deletedAt),
   }));
-  return { version: raw.version ?? 1, projects, items, groceries };
+  const stores = (raw.stores || []).filter((s) => typeof s.name === "string").map((s) => clean({
+    id: (s.id || newID()).toUpperCase(),
+    name: s.name,
+    colorIndex: count(s.colorIndex ?? 1, 0),
+    createdAt: time(s.createdAt) ?? t,
+    modifiedAt: time(s.modifiedAt) ?? t,
+    deletedAt: time(s.deletedAt),
+  }));
+  return { version: raw.version ?? 1, projects, items, groceries, stores };
+}
+
+/**
+ * The document as written to the cloud (TodoData.encode in Swift). Groceries on added lists go under
+ * their own key: app versions from before added lists would read them as Costco's and save them that
+ * way; a key they don't know they just leave out, and the merge puts it back.
+ */
+export function toDocument(data) {
+  const { groceries = [], stores = [], ...rest } = data;
+  const doc = { ...rest, groceries: groceries.filter((g) => !isCustomStore(g.store)) };
+  const custom = groceries.filter((g) => isCustomStore(g.store));
+  if (custom.length) doc.customGroceries = custom;
+  if (stores.length) doc.stores = stores;
+  return doc;
 }
 
 export function emptyData(now = new Date()) {
@@ -126,6 +148,7 @@ export function emptyData(now = new Date()) {
     projects: [{ id: INBOX_ID, name: "Inbox", colorIndex: 0, sortOrder: -1, createdAt: t, modifiedAt: t }],
     items: [],
     groceries: [],
+    stores: [],
   };
 }
 
@@ -153,6 +176,7 @@ export function purgeTombstones(data, cutoffMs) {
   data.items = data.items.filter((i) => !(i.deletedAt && ms(i.deletedAt) < cutoffMs));
   data.projects = data.projects.filter((p) => !(p.deletedAt && ms(p.deletedAt) < cutoffMs && p.id !== INBOX_ID));
   data.groceries = (data.groceries || []).filter((g) => !(g.deletedAt && ms(g.deletedAt) < cutoffMs));
+  data.stores = (data.stores || []).filter((s) => !(s.deletedAt && ms(s.deletedAt) < cutoffMs));
   return data;
 }
 
@@ -169,6 +193,7 @@ export function merge(local, remote) {
     projects: mergeRecords(local.projects, remote.projects),
     items: mergeRecords(local.items, remote.items),
     groceries: mergeRecords(local.groceries || [], remote.groceries || []),
+    stores: mergeRecords(local.stores || [], remote.stores || []),
   };
 }
 
@@ -214,7 +239,7 @@ export function sameRecords(a, b) {
     return x.every((r) => m.has(r.id) && sameRecord(r, m.get(r.id)));
   };
   return a.version === b.version && same(a.items, b.items) && same(a.projects, b.projects)
-    && same(a.groceries || [], b.groceries || []);
+    && same(a.groceries || [], b.groceries || []) && same(a.stores || [], b.stores || []);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -227,21 +252,23 @@ export function stamp(before, after, now = new Date()) {
   const changedItems = new Set(changes(before.items, after.items).filter(([, n]) => n).map(([, n]) => n.id));
   const changedProjects = new Set(changes(before.projects, after.projects).filter(([, n]) => n).map(([, n]) => n.id));
   const changedGroceries = new Set(changes(before.groceries || [], after.groceries || []).filter(([, n]) => n).map(([, n]) => n.id));
+  const changedStores = new Set(changes(before.stores || [], after.stores || []).filter(([, n]) => n).map(([, n]) => n.id));
   for (const i of out.items) if (changedItems.has(i.id)) i.modifiedAt = t;
   for (const p of out.projects) if (changedProjects.has(p.id)) p.modifiedAt = t;
   for (const g of out.groceries || []) if (changedGroceries.has(g.id)) g.modifiedAt = t;
+  for (const s of out.stores || []) if (changedStores.has(s.id)) s.modifiedAt = t;
   return out;
 }
 
 /** What to put back to undo before -> after. */
 export function revert(before, after) {
   return { items: changes(before.items, after.items), projects: changes(before.projects, after.projects),
-    groceries: changes(before.groceries || [], after.groceries || []) };
+    groceries: changes(before.groceries || [], after.groceries || []), stores: changes(before.stores || [], after.stores || []) };
 }
 
 /** True if the revert has nothing to put back (the edit changed nothing). */
 export function isEmptyRevert(r) {
-  return !r.items.length && !r.projects.length && !r.groceries.length;
+  return !r.items.length && !r.projects.length && !r.groceries.length && !r.stores.length;
 }
 
 /**
@@ -265,9 +292,11 @@ export function applyRevert(r, data, now = new Date()) {
     }
   };
   out.groceries = out.groceries || [];
+  out.stores = out.stores || [];
   put(r.items, out.items);
   put(r.projects, out.projects);
   put(r.groceries || [], out.groceries);
+  put(r.stores || [], out.stores);
   return out;
 }
 
@@ -568,12 +597,58 @@ export function moveProject(d, id, offset) {
 // history for "buy again"). Re-adding a name the store has seen revives that record, so each
 // store keeps one record per thing ever bought, and the history stays small.
 
-export const STORES = [
-  { key: "costco", name: "Costco", short: "Costco" },
-  { key: "ranch99", name: "99 Ranch", short: "99 Ranch" },
-  { key: "tjwf", name: "Trader Joe's / Whole Foods", short: "TJ's / WF" },
+export const STORES = [ // built in; you can add more lists (records in data.stores)
+  { key: "costco", name: "Costco", short: "Costco", colorIndex: 9 },
+  { key: "ranch99", name: "99 Ranch", short: "99 Ranch", colorIndex: 4 },
+  { key: "tjwf", name: "Trader Joe's / Whole Foods", short: "TJ's / WF", colorIndex: 5 },
 ];
 const STORE_KEYS = STORES.map((s) => s.key);
+const isID = (s) => typeof s === "string" && /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(s);
+
+/** A list you added: its key is its record's id. */
+export const isCustomStore = (key) => !STORE_KEYS.includes(key);
+
+/** Every list, left to right: the built-in stores, then the ones you added, oldest first. */
+export function stores(d) {
+  const added = (d.stores || []).filter((s) => !s.deletedAt)
+    .sort((a, b) => ms(a.createdAt) - ms(b.createdAt) || (a.id < b.id ? -1 : 1));
+  return [...STORES, ...added.map((s) => ({ key: s.id, name: s.name, short: s.name, colorIndex: s.colorIndex }))];
+}
+
+/** Things still to get, over all lists. */
+export function openCount(d) {
+  return stores(d).reduce((n, s) => n + groceryList(d, s.key).length, 0);
+}
+
+/** The first color no list has yet. */
+export function nextStoreColor(d) {
+  const used = stores(d).map((s) => s.colorIndex);
+  for (let k = 1; k < PROJECT_COLOR_COUNT; k++) if (!used.includes(k)) return k;
+  return 1;
+}
+
+/** Returns the new list's key. */
+export function addStore(d, name, colorIndex = null, now = new Date()) {
+  const t = isoTime(now);
+  const s = { id: newID(), name, colorIndex: colorIndex ?? nextStoreColor(d), createdAt: t, modifiedAt: t };
+  d.stores = [...(d.stores || []), s];
+  return s.id;
+}
+
+export function updateStore(d, key, name, colorIndex) {
+  const s = (d.stores || []).find((x) => x.id === key);
+  if (s) { s.name = name; s.colorIndex = colorIndex; }
+  return "List edited";
+}
+
+/** Delete a list you added and everything on it, history included. */
+export function deleteStore(d, key, now = new Date()) {
+  const s = (d.stores || []).find((x) => x.id === key);
+  if (!s) return "";
+  s.deletedAt = isoTime(now);
+  deleteGroceries(d, liveGroceries(d).filter((g) => g.store === key).map((g) => g.id), now);
+  return "List deleted";
+}
 
 const liveGroceries = (d) => (d.groceries || []).filter((g) => !g.deletedAt);
 const nameKey = (s) => s.trim().toLowerCase().replace(/\s+/g, " ");
@@ -644,7 +719,8 @@ export function toggleGrocery(d, ids, now = new Date()) {
   for (const g of pickGroceries(d, ids)) {
     if (all) delete g.checkedAt; else g.checkedAt = isoTime(now);
   }
-  return all ? "Back on the list" : "In the cart";
+  const custom = pickGroceries(d, ids).every((g) => isCustomStore(g.store));
+  return all ? "Back on the list" : custom ? "Done" : "In the cart";
 }
 
 /** Done shopping at a store: what's in the cart counts as bought and moves to "buy again". */
@@ -655,7 +731,7 @@ export function clearCart(d, store, now = new Date()) {
     g.clearedAt = isoTime(now);
     g.timesBought += 1;
   }
-  return cart.length ? "Cart cleared" : "";
+  return !cart.length ? "" : isCustomStore(store) ? "Cleared" : "Cart cleared";
 }
 
 /** Put bought things back on the list (from "buy again"). */
@@ -676,7 +752,7 @@ export function updateGrocery(d, edited) {
     g.name = edited.name;
     g.qty = Math.max(1, Math.round(+edited.qty) || 1);
     g.note = edited.note ?? "";
-    g.store = STORE_KEYS.includes(edited.store) ? edited.store : g.store;
+    g.store = stores(d).some((s) => s.key === edited.store) ? edited.store : g.store;
   }
   return "Edited";
 }
